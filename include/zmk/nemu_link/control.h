@@ -15,6 +15,10 @@ int zmk_nemu_link_register_observer(const struct zmk_nemu_link_observer *observe
 /* Thread context. Zero means accepted/no change, not radio transition complete. */
 int zmk_nemu_link_request_mode(bool esb);
 int zmk_nemu_link_request_peer_mode(bool esb);
+/* Reserve radio mode and suspend BLE without starting the normal secure ESB
+ * link. The caller restores the returned prior BLE/ESB state after RF use. */
+int zmk_nemu_link_rf_suspend(bool *reserved, bool *restore_ble);
+int zmk_nemu_link_rf_resume(bool restore_ble);
 bool zmk_nemu_link_owns_radio(void);
 /* Enable or disable high-rate input tracking for one sensor instance. The
  * device pointer is an opaque, stable identity and each sensor is independent.

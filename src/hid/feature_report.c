@@ -10,6 +10,7 @@ _Static_assert(20 + NEMU_LINK_BATTERY_STATUS_SIZE <= NEMU_LINK_HID_FEATURE_REPOR
 #endif
 
 #define COMMAND_KEY_WRITE 1
+#define COMMAND_CHANNELS_WRITE 3
 
 int nemu_link_hid_feature_report_get(uint8_t out[NEMU_LINK_HID_FEATURE_REPORT_SIZE]) {
     struct nemu_link_key_provision_status status;
@@ -40,17 +41,63 @@ int nemu_link_hid_feature_report_get(uint8_t out[NEMU_LINK_HID_FEATURE_REPORT_SI
         out[12 + i] = (uint8_t)(status.fingerprint >> (i * 8));
     }
     memcpy(out + 27, status.address, sizeof(status.address));
-    out[31] = 3; /* Capabilities: shared radio address and channel provisioning. */
+    out[31] = 11; /* Shared address, channel provisioning, and channel-only update. */
     out[32] = status.channel_count;
     memcpy(out + 33, status.channels, sizeof(status.channels));
     return 0;
 }
 
 int nemu_link_hid_feature_report_set(const uint8_t *report, size_t length) {
-    if (length != NEMU_LINK_HID_FEATURE_REPORT_SIZE || !report ||
-        report[0] != NEMU_LINK_HID_FEATURE_REPORT_ID ||
-        report[1] != NEMU_LINK_HID_FEATURE_PROTOCOL_VERSION || report[2] != COMMAND_KEY_WRITE) {
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+    if (nemu_link_rf_session_busy()) {
+        return -EBUSY;
+    }
+#endif
+    if ((length != NEMU_LINK_HID_FEATURE_REPORT_SIZE && length != NEMU_LINK_HID_RF_REPORT_SIZE) ||
+        !report || report[0] != NEMU_LINK_HID_FEATURE_REPORT_ID ||
+        report[1] != NEMU_LINK_HID_FEATURE_PROTOCOL_VERSION ||
+        (report[2] != COMMAND_KEY_WRITE && report[2] != COMMAND_CHANNELS_WRITE)) {
         return -EINVAL;
+    }
+    for (size_t i = NEMU_LINK_HID_FEATURE_REPORT_SIZE; i < length; i++) {
+        if (report[i]) {
+            return -EINVAL;
+        }
+    }
+    if (report[2] == COMMAND_CHANNELS_WRITE) {
+        for (int i = 8; i < 28; ++i) {
+            if (report[i])
+                return -EINVAL;
+        }
+        uint8_t channel_count = report[28];
+        uint8_t channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX] = {report[29], report[30], report[31]};
+        if (!channel_count || channel_count > NEMU_LINK_RADIO_CHANNEL_COUNT_MAX) {
+            return -EINVAL;
+        }
+        for (uint8_t i = 0; i < channel_count; i++) {
+            if (channels[i] > NEMU_LINK_RADIO_CHANNEL_MAX || (channels[i] & 1U)) {
+                return -EINVAL;
+            }
+            for (uint8_t j = 0; j < i; j++) {
+                if (channels[i] == channels[j]) {
+                    return -EINVAL;
+                }
+            }
+        }
+        for (uint8_t i = channel_count; i < NEMU_LINK_RADIO_CHANNEL_COUNT_MAX; i++) {
+            if (channels[i]) {
+                return -EINVAL;
+            }
+        }
+        for (int i = 32; i < NEMU_LINK_HID_FEATURE_REPORT_SIZE; ++i) {
+            if (report[i])
+                return -EINVAL;
+        }
+        uint32_t response = 0;
+        for (int i = 0; i < 4; ++i)
+            response |= (uint32_t)report[4 + i] << (i * 8);
+        return nemu_link_key_provision_channels_submit(report[3], response, channels,
+                                                       channel_count);
     }
     for (int i = 32; i < NEMU_LINK_HID_FEATURE_REPORT_SIZE; ++i) {
         if (report[i]) {

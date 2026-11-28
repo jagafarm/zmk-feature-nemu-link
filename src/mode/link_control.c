@@ -47,6 +47,18 @@ int zmk_nemu_link_request_peer_mode(bool esb) {
 }
 #if !IS_ENABLED(CONFIG_ZMK_NEMU_LINK_MODE_SWITCH)
 int zmk_nemu_link_request_mode(bool esb) { return -ENOTSUP; }
+int zmk_nemu_link_rf_suspend(bool *reserved, bool *restore_ble) {
+    if (!reserved || !restore_ble) {
+        return -EINVAL;
+    }
+    *reserved = false;
+    *restore_ble = false;
+    return -ENOTSUP;
+}
+int zmk_nemu_link_rf_resume(bool restore_ble) {
+    (void)restore_ble;
+    return -ENOTSUP;
+}
 bool zmk_nemu_link_owns_radio(void) {
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT)
     /* A standalone keyboard owns its normal local input and USB endpoint. */

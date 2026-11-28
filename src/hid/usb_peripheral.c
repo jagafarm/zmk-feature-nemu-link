@@ -13,32 +13,60 @@ LOG_MODULE_REGISTER(nemu_link_usb_peripheral, CONFIG_ZMK_LOG_LEVEL);
 
 static const uint8_t descriptor[] = {
     0x06, 0x00, 0xff, /* Vendor-defined usage page 0xff00. */
-    0x09, 0x01, 0xa1, 0x01, 0x85, NEMU_LINK_HID_FEATURE_REPORT_ID,
-    0x09, 0x02, 0x15, 0x00, 0x26, 0xff,
-    0x00, 0x75, 0x08, 0x95, 0x24, 0xb1,
+    0x09, 0x01, 0xa1,
+    0x01, 0x85, NEMU_LINK_HID_FEATURE_REPORT_ID,
+    0x09, 0x02, 0x15,
+    0x00, 0x26, 0xff,
+    0x00, 0x75, 0x08,
+    0x95, 0x24, 0xb1,
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+    0x02, 0x85, NEMU_LINK_HID_RF_REPORT_ID,
+    0x09, 0x03, 0x75,
+    0x08, 0x95, NEMU_LINK_HID_RF_REPORT_SIZE - 1,
+    0xb1, 0x02, 0xc0,
+#else
     0x02, 0xc0,
+#endif
 };
 static uint8_t status_report[NEMU_LINK_HID_FEATURE_REPORT_SIZE];
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+static uint8_t rf_report[NEMU_LINK_HID_RF_REPORT_SIZE];
+#endif
 
 static int get_report(const struct device *dev, struct usb_setup_packet *setup, int32_t *len,
                       uint8_t **data) {
     ARG_UNUSED(dev);
-    if (setup->wValue != (0x300 | NEMU_LINK_HID_FEATURE_REPORT_ID))
+    int rc;
+    if (setup->wValue == (0x300 | NEMU_LINK_HID_FEATURE_REPORT_ID)) {
+        rc = nemu_link_hid_feature_report_get(status_report);
+        *len = sizeof(status_report);
+        *data = status_report;
+    }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+    else if (setup->wValue == (0x300 | NEMU_LINK_HID_RF_REPORT_ID)) {
+        rc = nemu_link_hid_rf_report_get(rf_report);
+        *len = sizeof(rf_report);
+        *data = rf_report;
+    }
+#endif
+    else {
         return -ENOTSUP;
-    int rc = nemu_link_hid_feature_report_get(status_report);
+    }
     if (rc)
         return rc;
-    *len = sizeof(status_report);
-    *data = status_report;
     return 0;
 }
 
 static int set_report(const struct device *dev, struct usb_setup_packet *setup, int32_t *len,
                       uint8_t **data) {
     ARG_UNUSED(dev);
-    if (setup->wValue != (0x300 | NEMU_LINK_HID_FEATURE_REPORT_ID))
-        return -ENOTSUP;
-    return nemu_link_hid_feature_report_set(*data, *len);
+    if (setup->wValue == (0x300 | NEMU_LINK_HID_FEATURE_REPORT_ID))
+        return nemu_link_hid_feature_report_set(*data, *len);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY)
+    if (setup->wValue == (0x300 | NEMU_LINK_HID_RF_REPORT_ID))
+        return nemu_link_hid_rf_report_set(*data, *len);
+#endif
+    return -ENOTSUP;
 }
 
 static const struct hid_ops ops = {.get_report = get_report, .set_report = set_report};

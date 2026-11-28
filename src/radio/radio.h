@@ -29,6 +29,13 @@ int nemu_link_radio_enable(bool enabled);
 uint8_t nemu_link_radio_debug_state(void);
 int nemu_link_radio_send(app_esb_data_t *packet);
 int nemu_link_radio_discard_pipe(uint8_t pipe);
+int nemu_link_radio_rf_acquire(bool *restore_link);
+int nemu_link_radio_rf_start(app_esb_mode_t mode, uint32_t session_id, uint8_t channel);
+int nemu_link_radio_rf_set_channel(uint8_t channel);
+int nemu_link_radio_rf_send(const uint8_t *data, uint8_t length, uint32_t timeout_ms);
+int nemu_link_radio_rf_receive(uint8_t *data, uint8_t *length, int8_t *rssi, uint32_t timeout_ms);
+int nemu_link_radio_rf_stop(void);
+int nemu_link_radio_rf_release(bool restore_link);
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)
 int nemu_link_radio_scan_frequency_locked(uint8_t channel, int8_t *minimum, int8_t *maximum,
                                           int8_t *mean, uint16_t *samples);

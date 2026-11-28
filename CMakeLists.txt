@@ -105,12 +105,14 @@ if(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL AND CONFIG_ZMK_NEMU_LINK_MODE_SWITCH AND
    NOT CONFIG_ZMK_NEMU_LINK_IDLE)
   message(FATAL_ERROR "Nemu-link peripheral requires idle radio management")
 endif()
-zephyr_library_sources(src/security/key_record.c src/security/key_store.c src/security/key_provision.c src/security/secure.c src/hid/feature_report.c)
+zephyr_library_sources(src/security/key_record.c src/security/key_store.c src/security/key_provision.c
+  src/security/secure.c src/hid/feature_report.c)
+zephyr_library_sources_ifdef(CONFIG_ZMK_NEMU_LINK_CHANNEL_SURVEY src/hid/rf_session.c)
 if(CONFIG_ZMK_NEMU_LINK_KEY_PROVISION_USB AND NOT CONFIG_ZMK_USB)
   zephyr_library_sources(src/hid/usb_peripheral.c)
 endif()
 zephyr_library_include_directories("${ZEPHYR_MBEDTLS_MODULE_DIR}/include")
-zephyr_library_sources(src/link/link.c src/link/link_peripheral.c src/link/link_frame.c src/link/split_frame.c
+zephyr_library_sources(src/packet_stats.c src/link/link.c src/link/link_peripheral.c src/link/link_frame.c src/link/split_frame.c
   src/link/link_esb.c src/radio/esb_hop_radio.c src/radio/radio_hw.c src/hop/hop.c)
 if(CONFIG_ZMK_SPLIT)
   zephyr_library_sources(src/link/link_split.c src/role/role_adapter.c)

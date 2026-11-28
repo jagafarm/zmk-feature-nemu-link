@@ -72,14 +72,12 @@ int nemu_link_clock_release(void) {
 }
 
 #ifndef NEMU_LINK_CLOCK_HOST_TEST
-int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
-                       const uint8_t *prefixes, size_t prefix_count, esb_event_handler handler) {
+static int hw_start_with_address(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
+                                 const uint8_t *address, bool measurement, const uint8_t *prefixes,
+                                 size_t prefix_count, esb_event_handler handler) {
     uint8_t base_address[NEMU_LINK_RADIO_ADDRESS_SIZE];
     uint8_t base_address_1[NEMU_LINK_RADIO_ADDRESS_SIZE];
-    int address_status = nemu_link_key_store_read_radio_address(base_address);
-    if (address_status) {
-        return address_status;
-    }
+    memcpy(base_address, address, sizeof(base_address));
     memcpy(base_address_1, base_address, sizeof(base_address_1));
     struct esb_config config = ESB_DEFAULT_CONFIG;
     config.mode = mode == APP_ESB_MODE_PTX ? ESB_MODE_PTX : ESB_MODE_PRX;
@@ -97,7 +95,7 @@ int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
     config.data_whitening = IS_ENABLED(CONFIG_ZMK_NEMU_LINK_DATA_WHITENING);
     config.whitening_iv = CONFIG_ZMK_NEMU_LINK_DATA_WHITENING_IV;
     config.retransmit_delay = CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY;
-    config.retransmit_count = CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT;
+    config.retransmit_count = measurement ? 0 : CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT;
     config.tx_mode = ESB_TXMODE_MANUAL_START;
     config.selective_auto_ack = true;
     config.use_fast_ramp_up = true;
@@ -165,6 +163,22 @@ int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
     }
     NVIC_SetPriority(RADIO_IRQn, 0);
     return mode == APP_ESB_MODE_PRX ? esb_start_rx() : 0;
+}
+
+int nemu_link_hw_start(app_esb_mode_t mode, bool hop_enabled, uint8_t channel,
+                       const uint8_t *prefixes, size_t prefix_count, esb_event_handler handler) {
+    uint8_t address[NEMU_LINK_RADIO_ADDRESS_SIZE];
+    int status = nemu_link_key_store_read_radio_address(address);
+    if (status) {
+        return status;
+    }
+    return hw_start_with_address(mode, hop_enabled, channel, address, false, prefixes, prefix_count,
+                                 handler);
+}
+
+int nemu_link_hw_start_rf(app_esb_mode_t mode, uint8_t channel, const uint8_t address[4],
+                          uint8_t prefix, esb_event_handler handler) {
+    return hw_start_with_address(mode, true, channel, address, true, &prefix, 1, handler);
 }
 
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_CHANNEL_SCAN)

@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #include <zmk/nemu_link/key_record.h>
 
@@ -27,3 +28,7 @@ int nemu_link_key_provision_submit(uint8_t sequence, uint32_t response,
                                    const uint8_t address[NEMU_LINK_RADIO_ADDRESS_SIZE],
                                    const uint8_t channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX],
                                    uint8_t channel_count);
+/* Queue a channel-list update while preserving the provisioned key and address. */
+int nemu_link_key_provision_channels_submit(
+    uint8_t sequence, uint32_t response, const uint8_t channels[NEMU_LINK_RADIO_CHANNEL_COUNT_MAX],
+    uint8_t channel_count);

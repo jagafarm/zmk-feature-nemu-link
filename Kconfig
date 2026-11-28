@@ -171,6 +171,29 @@ config ZMK_NEMU_LINK_PERIPHERAL_WAIT_USB
 config ZMK_NEMU_LINK_PERIPHERAL_ID
     int "ESB sender source ID"
     default 0
+
+config ZMK_NEMU_LINK_CHANNEL_SURVEY
+    bool "Enable Studio RF channel survey (PER/RSSI)"
+    depends on ZMK_NEMU_LINK && (SOC_NRF52833 || SOC_NRF52840)
+    default y
+    help
+      Enable the Studio-controlled RF channel survey HID report used to
+      measure packet error rate and RSSI. Disable to remove the survey report
+      and session worker from the firmware while retaining normal Nemu-link
+      operation.
+
+config ZMK_NEMU_LINK_RF_TOPOLOGY
+    int "RF session keyboard topology"
+    depends on ZMK_NEMU_LINK_CHANNEL_SURVEY
+    range 0 3
+    default 0 if BOARD_NEMU_LINK_DONGLE
+    default 3 if ZMK_SPLIT && ZMK_NEMU_LINK_PERIPHERAL_ID = 1
+    default 2 if ZMK_SPLIT
+    default 1
+    help
+      Topology advertised by the RF measurement HID interface: 0 for the
+      receiver, 1 for a single keyboard, 2 for the left half, and 3 for the
+      right half.
 config ZMK_NEMU_LINK_PERIPHERAL_COUNT
     int "ESB receiver source count"
     default 2

@@ -42,6 +42,7 @@ extern const struct zmk_split_transport_peripheral *zmk_nemu_link_peripheral_tra
 #include <zmk/nemu_link/control.h>
 #include <zmk/nemu_link/internal.h>
 #include <zmk/nemu_link/hop_radio.h>
+#include <zmk/nemu_link/packet_stats.h>
 #include "radio.h"
 #include "link_internal.h"
 #include <zmk/nemu_link/selection.h>
@@ -352,7 +353,10 @@ int idle_wake(void) {
         retry_wake_ms = k_uptime_get() + CONFIG_ZMK_NEMU_LINK_IDLE_RETRY_MS;
         /* Never renew liveness or consider a failed wake a successful send.
          * The existing link LOST -> fresh HELLO path handles reconnection. */
-        peripheral.phase = NEMU_LINK_LINK_PERIPHERAL_LOST;
+        if (peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_LOST) {
+            nemu_link_packet_stats_disconnect();
+            peripheral.phase = NEMU_LINK_LINK_PERIPHERAL_LOST;
+        }
         LOG_WRN("idle wake failed err=%d; link reconnect required", err);
         return err;
     }
@@ -792,6 +796,7 @@ static void positions(uint8_t source, struct nemu_link_link_keys keys, bool pres
 
 static void apply_result(uint8_t source, const struct nemu_link_link_result *out) {
     if (out->disconnected) {
+        nemu_link_packet_stats_disconnect();
         nemu_link_radio_discard_pipe(source);
         nemu_link_secure_reset(secure_peer(source));
         nemu_link_battery_disconnect(source);
@@ -1771,6 +1776,10 @@ static void process_rx_frame(struct rx_frame *frame) {
     nemu_link_trace_mark(NEMU_LINK_TRACE_ACK_APPLY_BEGIN, message.kind);
     bool fresh = nemu_link_hop_link_peripheral_receive(&peripheral, &hop, &message, &notice, now);
     nemu_link_trace_mark(NEMU_LINK_TRACE_ACK_APPLY_END, fresh);
+    if (previous == NEMU_LINK_LINK_PERIPHERAL_UP &&
+        peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
+        nemu_link_packet_stats_disconnect();
+    }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_SYNC)
     if (fresh && message.kind == NEMU_LINK_LINK_ACK && message.studio_pending) {
         nemu_link_studio_notify();
@@ -1883,7 +1892,12 @@ static void service(struct k_work *work) {
         k_work_reschedule(&link_work, K_MSEC(100));
         return;
     }
+    enum nemu_link_link_peripheral_phase previous_phase = peripheral.phase;
     nemu_link_link_peripheral_tick(&peripheral, now);
+    if (previous_phase == NEMU_LINK_LINK_PERIPHERAL_UP &&
+        peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
+        nemu_link_packet_stats_disconnect();
+    }
     if (peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
         if (audio_callbacks && audio_callbacks->control) {
             audio_callbacks->control(UINT8_MAX, false);

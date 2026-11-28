@@ -44,7 +44,10 @@ LOG_MODULE_REGISTER(nemu_link_switch, LOG_LEVEL_INF);
 
 static bool esb_active;
 static bool ble_suspended;
+static bool ble_controller_disabled;
 static bool mode_pending;
+static bool rf_mode_reserved;
+static bool rf_restore_ble;
 static bool target_esb;
 static bool boot_esb_pending = IS_ENABLED(CONFIG_ZMK_NEMU_LINK_BOOT_ESB);
 static K_MUTEX_DEFINE(mode_lock);
@@ -95,6 +98,7 @@ static int resume_ble(void) {
     if (err) {
         return err;
     }
+    ble_controller_disabled = false;
     LOG_INF("BLE bond reload starting");
     err = settings_load_subtree("bt");
     LOG_INF("BLE bond reload returned %d", err);
@@ -169,6 +173,7 @@ static void mode_work_handler(struct k_work *work) {
             }
             goto done;
         }
+        ble_controller_disabled = true;
 #endif
         LOG_INF("Selecting ESB peripheral transport");
         err = set_esb_transport_enabled(true);
@@ -222,7 +227,16 @@ K_WORK_DELAYABLE_DEFINE(mode_work, mode_work_handler);
 
 static int request_mode(bool target, uint32_t settle_ms) {
     k_mutex_lock(&mode_lock, K_FOREVER);
-    if (mode_pending || esb_active == target) {
+    if (rf_mode_reserved) {
+        k_mutex_unlock(&mode_lock);
+        return -EBUSY;
+    }
+    if (mode_pending) {
+        int err = target_esb == target ? 0 : -EBUSY;
+        k_mutex_unlock(&mode_lock);
+        return err;
+    }
+    if (esb_active == target) {
         k_mutex_unlock(&mode_lock);
         return 0;
     }
@@ -253,6 +267,109 @@ int zmk_nemu_link_request_mode(bool target) {
     }
 #endif
     return request_mode(target, settle_ms);
+}
+int zmk_nemu_link_rf_suspend(bool *reserved, bool *restore_ble) {
+    if (!reserved || !restore_ble) {
+        return -EINVAL;
+    }
+    *reserved = false;
+    *restore_ble = false;
+
+    k_mutex_lock(&mode_lock, K_FOREVER);
+    bool preserve_boot_esb =
+        boot_esb_pending && ble_suspended && ble_controller_disabled && !esb_active;
+    if (mode_pending || rf_mode_reserved || (boot_esb_pending && !preserve_boot_esb)) {
+        k_mutex_unlock(&mode_lock);
+        return -EBUSY;
+    }
+    bool was_esb = esb_active;
+    bool pause_ble = !was_esb && !preserve_boot_esb;
+    if (pause_ble && ble_suspended) {
+        k_mutex_unlock(&mode_lock);
+        return -EBUSY;
+    }
+    mode_pending = true;
+    rf_mode_reserved = true;
+    rf_restore_ble = pause_ble;
+    target_esb = was_esb;
+    if (pause_ble) {
+        ble_suspended = true;
+    }
+    *reserved = true;
+    *restore_ble = pause_ble;
+    k_mutex_unlock(&mode_lock);
+
+    int err = 0;
+    bool bluetooth_disable_attempted = false;
+    if (pause_ble) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL)
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_SYNC)
+        nemu_link_studio_release_all();
+#endif
+        zmk_endpoint_clear_reports();
+#elif !IS_ENABLED(CONFIG_ZMK_SPLIT)
+        zmk_endpoint_clear_reports();
+#endif
+        err = set_esb_transport_enabled(false);
+        if (!err) {
+#if IS_ENABLED(CONFIG_ZMK_BLE)
+            bluetooth_disable_attempted = true;
+            err = bt_disable();
+#else
+            err = -ENOTSUP;
+#endif
+        }
+    }
+
+    if (err) {
+        int recovery_err = bluetooth_disable_attempted ? resume_ble() : select_ble_transport();
+        if (recovery_err == -ENODEV) {
+            recovery_err = 0;
+        }
+        k_mutex_lock(&mode_lock, K_FOREVER);
+        mode_pending = false;
+        if (!recovery_err) {
+            ble_suspended = false;
+            rf_mode_reserved = false;
+            rf_restore_ble = false;
+            *reserved = false;
+            *restore_ble = false;
+        }
+        k_mutex_unlock(&mode_lock);
+        nemu_link_notify_mode_changed(zmk_nemu_link_owns_radio(), err);
+        return err;
+    }
+
+    k_mutex_lock(&mode_lock, K_FOREVER);
+    mode_pending = false;
+    k_mutex_unlock(&mode_lock);
+    nemu_link_notify_mode_changed(zmk_nemu_link_owns_radio(), 0);
+    return 0;
+}
+
+int zmk_nemu_link_rf_resume(bool restore_ble) {
+    k_mutex_lock(&mode_lock, K_FOREVER);
+    if (!rf_mode_reserved || mode_pending || rf_restore_ble != restore_ble) {
+        k_mutex_unlock(&mode_lock);
+        return -EINVAL;
+    }
+    mode_pending = true;
+    target_esb = !restore_ble;
+    k_mutex_unlock(&mode_lock);
+
+    int err = restore_ble ? resume_ble() : 0;
+
+    k_mutex_lock(&mode_lock, K_FOREVER);
+    mode_pending = false;
+    if (!err) {
+        rf_mode_reserved = false;
+        rf_restore_ble = false;
+    } else if (restore_ble) {
+        ble_suspended = true;
+    }
+    k_mutex_unlock(&mode_lock);
+    nemu_link_notify_mode_changed(zmk_nemu_link_owns_radio(), err);
+    return err;
 }
 int nemu_link_recover_ble(void) { return request_mode(false, 0); }
 

@@ -18,6 +18,7 @@ static uint8_t radio_index;
 #include "radio_hw.h"
 #include <zmk/nemu_link/hop.h>
 #include <zmk/nemu_link/hop_radio.h>
+#include <zmk/nemu_link/packet_stats.h>
 
 LOG_MODULE_REGISTER(nemu_link_radio, LOG_LEVEL_INF);
 #define RADIO_NODE DT_COMPAT_GET_ANY_STATUS_OKAY(sekigon_nemu_link_radio)
@@ -28,6 +29,11 @@ static uint8_t radio_index;
 static app_esb_mode_t m_mode;
 static app_esb_callback_t m_callback;
 static bool m_active, m_enabled;
+static bool rf_active;
+static bool rf_reserved;
+static app_esb_mode_t rf_mode;
+static int rf_tx_status;
+K_SEM_DEFINE(rf_event_sem, 0, 1);
 #endif
 #include <zmk/nemu_link/wire.h>
 #include <zmk/nemu_link/hop.h>
@@ -81,6 +87,13 @@ static bool is_control(const struct esb_payload *p) {
 }
 #endif
 static uint16_t ack_msg_id[NEMU_LINK_HOP_SOURCES][CONFIG_ESB_TX_FIFO_SIZE];
+static void report_event(app_esb_event_t *event) {
+    if (event->evt_type == APP_ESB_EVT_RX) {
+        nemu_link_packet_stats_rx(event->rssi_dbm);
+    }
+    m_callback(event);
+}
+
 static void ack_retired(uint8_t pipe) {
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_PROTOCOL)
     bool control = ack_control[pipe][0];
@@ -94,8 +107,9 @@ static void ack_retired(uint8_t pipe) {
     memmove(ack_control[pipe], ack_control[pipe] + 1, ack_count[pipe] * sizeof(bool));
 #endif
     memmove(ack_msg_id[pipe], ack_msg_id[pipe] + 1, ack_count[pipe] * sizeof(uint16_t));
+    nemu_link_packet_stats_tx(true);
     app_esb_event_t event = {.evt_type = APP_ESB_EVT_TX_SUCCESS, .pipe = pipe, .msg_id = msg_id};
-    m_callback(&event);
+    report_event(&event);
 }
 static void reconcile_ack_fifo(void) {
     for (uint8_t pipe = 0; pipe < NEMU_LINK_HOP_SOURCES; pipe++) {
@@ -165,6 +179,18 @@ static int start_radio(void) {
     m_active = true;
     return 0;
 }
+
+static void rf_event(const struct esb_evt *event) {
+    if (event->evt_id == ESB_EVENT_TX_SUCCESS) {
+        rf_tx_status = 0;
+        k_sem_give(&rf_event_sem);
+    } else if (event->evt_id == ESB_EVENT_TX_FAILED) {
+        rf_tx_status = -EIO;
+        k_sem_give(&rf_event_sem);
+    } else if (event->evt_id == ESB_EVENT_RX_RECEIVED) {
+        k_sem_give(&rf_event_sem);
+    }
+}
 static int write_payload(const struct esb_payload *payload) {
     int err = esb_write_payload(payload);
     if (!err && m_mode == APP_ESB_MODE_PTX) {
@@ -186,11 +212,12 @@ static void complete(bool success) {
 #endif
     tx_active = false;
     inflight = (struct hop_tx){0};
+    nemu_link_packet_stats_tx(success);
     app_esb_event_t event = {
         .evt_type = success ? APP_ESB_EVT_TX_SUCCESS : APP_ESB_EVT_TX_FAIL,
         .msg_id = completed_id,
     };
-    m_callback(&event);
+    report_event(&event);
 }
 static void pump_locked(void) {
     if (!m_active || tx_active) {
@@ -342,7 +369,7 @@ static void hop_event(const struct esb_evt *event) {
                                   .rssi_dbm = (int8_t)-payload.rssi,
                                   .buf = payload.data,
                                   .data_length = payload.length};
-            m_callback(&rx);
+            report_event(&rx);
         }
         pump();
     }
@@ -352,7 +379,7 @@ static void discard_queue(void) {
         for (uint8_t i = 0; i < ack_count[pipe]; i++) {
             app_esb_event_t event = {
                 .evt_type = APP_ESB_EVT_TX_FAIL, .pipe = pipe, .msg_id = ack_msg_id[pipe][i]};
-            m_callback(&event);
+            report_event(&event);
         }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_PROTOCOL)
         memset(ack_control[pipe], 0, sizeof(ack_control[pipe]));
@@ -367,7 +394,7 @@ static void discard_queue(void) {
     while (!k_msgq_get(&hop_tx_queue, &entry, K_NO_WAIT)) {
         if (m_mode == APP_ESB_MODE_PTX) {
             app_esb_event_t event = {.evt_type = APP_ESB_EVT_TX_FAIL};
-            m_callback(&event); /* Balance adapter pending; never ACK delivery. */
+            report_event(&event); /* Balance adapter pending; never ACK delivery. */
         }
     }
 }
@@ -395,7 +422,7 @@ int nemu_link_radio_discard_pipe(uint8_t pipe) {
 #endif
         app_esb_event_t event = {
             .evt_type = APP_ESB_EVT_TX_FAIL, .pipe = pipe, .msg_id = ack_msg_id[pipe][i]};
-        m_callback(&event);
+        report_event(&event);
     }
     ack_count[pipe] = 0;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_PROTOCOL)
@@ -418,13 +445,16 @@ int nemu_link_radio_discard_pipe(uint8_t pipe) {
         }
 #endif
         app_esb_event_t event = {.evt_type = APP_ESB_EVT_TX_FAIL, .pipe = pipe, .msg_id = entry.id};
-        m_callback(&event);
+        report_event(&event);
     }
     pump_locked();
     irq_unlock(key);
     return 0;
 }
 int nemu_link_radio_send(app_esb_data_t *packet) {
+    if (rf_reserved || rf_active) {
+        return -EBUSY;
+    }
     if (!packet || !packet->data || !packet->len || packet->len > CONFIG_ESB_MAX_PAYLOAD_LENGTH ||
         packet->pipe >= NEMU_LINK_HOP_SOURCES) {
         return -EINVAL;
@@ -468,7 +498,7 @@ int nemu_link_radio_send(app_esb_data_t *packet) {
             if (old.payload.pipe == entry.payload.pipe && old.replaceable) {
                 app_esb_event_t event = {
                     .evt_type = APP_ESB_EVT_TX_FAIL, .pipe = old.payload.pipe, .msg_id = old.id};
-                m_callback(&event);
+                report_event(&event);
             } else {
                 k_msgq_put(&hop_tx_queue, &old, K_NO_WAIT);
             }
@@ -622,6 +652,9 @@ int nemu_link_radio_init(app_esb_mode_t mode, app_esb_callback_t callback) {
     return 0;
 }
 int nemu_link_radio_enable(bool value) {
+    if (rf_reserved || rf_active) {
+        return -EBUSY;
+    }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
     LOG_INF("radio enable request value=%u enabled=%u active=%u mode=%u clock=%u", value, m_enabled,
             m_active, m_mode, hf_clock_held);
@@ -671,6 +704,139 @@ int nemu_link_radio_enable(bool value) {
     }
     return err;
 }
+
+int nemu_link_radio_rf_acquire(bool *restore_link) {
+    if (!restore_link || rf_reserved || rf_active) {
+        return -EINVAL;
+    }
+    *restore_link = m_enabled || m_active;
+    int err = *restore_link ? nemu_link_radio_enable(false) : 0;
+    if (err) {
+        if (*restore_link) {
+            (void)nemu_link_radio_enable(true);
+        }
+        return err;
+    }
+    rf_reserved = true;
+    err = nemu_link_clock_acquire(2000);
+    if (err) {
+        rf_reserved = false;
+        if (*restore_link) {
+            (void)nemu_link_radio_enable(true);
+        }
+    }
+    return err;
+}
+
+int nemu_link_radio_rf_start(app_esb_mode_t mode, uint32_t session_id, uint8_t channel) {
+    if (!rf_reserved || rf_active || !hf_clock_held || session_id == 0 || channel > 80) {
+        return -EINVAL;
+    }
+    uint8_t address[4] = {0x4e, 0x4d, (uint8_t)session_id, (uint8_t)(session_id >> 8)};
+    int err = nemu_link_hw_start_rf(mode, channel, address, 0x7d, rf_event);
+    if (!err) {
+        rf_active = true;
+        rf_mode = mode;
+        k_sem_reset(&rf_event_sem);
+    }
+    return err;
+}
+
+int nemu_link_radio_rf_set_channel(uint8_t channel) {
+    if (!rf_active || channel > 80) {
+        return -EINVAL;
+    }
+    int err = rf_mode == APP_ESB_MODE_PRX ? esb_stop_rx() : 0;
+    if (!err && rf_mode == APP_ESB_MODE_PRX) {
+        err = esb_flush_rx();
+    }
+    if (!err) {
+        err = esb_set_rf_channel(channel);
+    }
+    if (!err && rf_mode == APP_ESB_MODE_PRX) {
+        err = esb_start_rx();
+    }
+    return err;
+}
+
+int nemu_link_radio_rf_send(const uint8_t *data, uint8_t length, uint32_t timeout_ms) {
+    if (!rf_active || !data || !length || length > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+        return -EINVAL;
+    }
+    struct esb_payload payload = {.pipe = 0, .length = length, .noack = true};
+    memcpy(payload.data, data, length);
+    k_sem_reset(&rf_event_sem);
+    int err = esb_write_payload(&payload);
+    if (!err) {
+        err = esb_start_tx();
+    }
+    if (err) {
+        esb_flush_tx();
+        return err;
+    }
+    err = k_sem_take(&rf_event_sem, K_MSEC(timeout_ms));
+    if (err) {
+        esb_flush_tx();
+        return err == -EAGAIN ? -ETIMEDOUT : err;
+    }
+    if (rf_tx_status) {
+        esb_flush_tx();
+    }
+    return rf_tx_status;
+}
+
+int nemu_link_radio_rf_receive(uint8_t *data, uint8_t *length, int8_t *rssi, uint32_t timeout_ms) {
+    if (!rf_active || !data || !length || !rssi) {
+        return -EINVAL;
+    }
+    int64_t deadline = k_uptime_get() + timeout_ms;
+    do {
+        struct esb_payload payload;
+        if (!esb_read_rx_payload(&payload)) {
+            if (payload.length > CONFIG_ESB_MAX_PAYLOAD_LENGTH) {
+                return -EMSGSIZE;
+            }
+            memcpy(data, payload.data, payload.length);
+            *length = payload.length;
+            *rssi = -(int8_t)payload.rssi;
+            return 0;
+        }
+        int err = k_sem_take(&rf_event_sem, K_TIMEOUT_ABS_MS(deadline));
+        if (err) {
+            return err == -EAGAIN ? -ETIMEDOUT : err;
+        }
+    } while (k_uptime_get() < deadline);
+    return -ETIMEDOUT;
+}
+
+int nemu_link_radio_rf_stop(void) {
+    if (!rf_active) {
+        return 0;
+    }
+    rf_active = false;
+    esb_disable();
+    NVIC_ClearPendingIRQ(ESB_RADIO_IRQ_NUMBER);
+    NVIC_ClearPendingIRQ(ESB_EVT_IRQ_NUMBER);
+    NVIC_ClearPendingIRQ(ESB_TIMER_IRQ);
+    return 0;
+}
+
+int nemu_link_radio_rf_release(bool restore_link) {
+    int err = nemu_link_radio_rf_stop();
+    int clock_err = nemu_link_clock_release();
+    if (!err) {
+        err = clock_err;
+    }
+    rf_reserved = false;
+    if (restore_link) {
+        int restore_err = nemu_link_radio_enable(true);
+        if (!err) {
+            err = restore_err;
+        }
+    }
+    return err;
+}
+
 uint8_t nemu_link_radio_debug_state(void) {
     return (uint8_t)((m_enabled ? BIT(0) : 0) | (m_active ? BIT(1) : 0));
 }
