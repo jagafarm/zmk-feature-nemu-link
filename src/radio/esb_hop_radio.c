@@ -393,7 +393,7 @@ static void discard_queue(void) {
     struct hop_tx entry;
     while (!k_msgq_get(&hop_tx_queue, &entry, K_NO_WAIT)) {
         if (m_mode == APP_ESB_MODE_PTX) {
-            app_esb_event_t event = {.evt_type = APP_ESB_EVT_TX_FAIL};
+            app_esb_event_t event = {.evt_type = APP_ESB_EVT_TX_FAIL, .msg_id = entry.id};
             report_event(&event); /* Balance adapter pending; never ACK delivery. */
         }
     }

@@ -102,6 +102,13 @@ static atomic_t receiver_ready;
 void zmk_nemu_link_set_receiver_ready(bool ready) { atomic_set(&receiver_ready, ready); }
 #endif
 static uint16_t tx_id;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+/* The id of the latest queued key STATE frame. TX_FAIL of that id keeps the
+ * probe interval until a later STATE is delivered (TX_SUCCESS). */
+static bool state_capture;
+static uint16_t state_msg_id;
+static atomic_t state_retry;
+#endif
 #define SERVICE_MS 10
 
 #if IS_ENABLED(CONFIG_BOARD_NEMU_LINK_DONGLE)
@@ -467,6 +474,13 @@ static int send_frame_internal(uint8_t source, uint8_t *bytes, size_t size) {
         ++tx_id;
     }
     packet.msg_id = tx_id;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    /* Captured under irq_lock: the completion cannot arrive before the id. */
+    if (state_capture) {
+        state_capture = false;
+        state_msg_id = tx_id;
+    }
+#endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     atomic_inc(&tx_pending);
 #endif
@@ -731,6 +745,15 @@ int nemu_link_native_send(app_esb_data_t *packet) {
 /* Called in ESB IRQ context. Copy bounded frames only; process on system work
  * queue alongside timeout and keymap/coordinator work. Never run ZMK here. */
 void nemu_link_radio_event(app_esb_event_t *event) {
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    if ((event->evt_type == APP_ESB_EVT_TX_SUCCESS || event->evt_type == APP_ESB_EVT_TX_FAIL) &&
+        event->msg_id && event->msg_id == state_msg_id) {
+        atomic_set(&state_retry, event->evt_type == APP_ESB_EVT_TX_FAIL);
+#if !IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+        k_work_reschedule(&link_work, K_NO_WAIT);
+#endif
+    }
+#endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     if (event->evt_type == APP_ESB_EVT_TX_SUCCESS || event->evt_type == APP_ESB_EVT_TX_FAIL) {
         if (atomic_get(&tx_pending) > 0) {
@@ -998,8 +1021,20 @@ static void transmit_state(uint64_t now) {
     }
     idle.phase = NEMU_LINK_IDLE_AWAKE;
 #endif
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    state_capture = message.kind == NEMU_LINK_LINK_STATE;
+#endif
     int err =
         send_message(&message, message.kind == NEMU_LINK_LINK_STATE ? received_mode : 0, false);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    if (state_capture) {
+        /* No frame was queued for this STATE: retry it like a TX_FAIL. */
+        state_capture = false;
+        atomic_set(&state_retry, 1);
+    } else if (err && message.kind == NEMU_LINK_LINK_STATE) {
+        atomic_set(&state_retry, 1);
+    }
+#endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
     if (message.kind == NEMU_LINK_LINK_STATE &&
         (nemu_link_link_keys_any(message.keys) || nemu_link_link_keys_any(previous))) {
@@ -1918,10 +1953,14 @@ static void service(struct k_work *work) {
     if (search_next(now) == now) {
         hop_service(now);
     }
-    peripheral.interval_ms =
-        hop.searching || hop.pending || peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP
-            ? hop_timing.probe_ms
-            : NEMU_LINK_LINK_INTERVAL_MS;
+    bool state_retry_due = false;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    state_retry_due = atomic_get(&state_retry) != 0;
+#endif
+    peripheral.interval_ms = hop.searching || hop.pending || state_retry_due ||
+                                     peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP
+                                 ? hop_timing.probe_ms
+                                 : NEMU_LINK_LINK_INTERVAL_MS;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     uint64_t deadline = next_tx_ms(now);
     bool must_wake = received_mode != 0;
