@@ -281,6 +281,37 @@ config ZMK_NEMU_LINK_STATE_RETRY
       state again until one is delivered, instead of waiting for the next
       key change or the idle heartbeat. The link ACK timeout still bounds it.
 
+config ZMK_NEMU_LINK_STATE_QUEUE
+    bool "Deliver every key state change in order until ESB accepts it"
+    depends on ZMK_NEMU_LINK_STATE_RETRY
+    default y
+    help
+      While the link is UP, queue each key state change (up to 8) and send
+      them one at a time: the next change goes out only after the previous
+      one got an ESB ACK, and a failed one is resent at the probe interval.
+      A short tap whose press failed is then still delivered as a press and
+      a release. Changes older than STATE_QUEUE_MS are dropped (the current
+      state is kept and still retried); the queue is cleared when the link
+      leaves UP. Adds no radio traffic unless a transmission failed.
+
+config ZMK_NEMU_LINK_STATE_QUEUE_MS
+    int "Give up on queued key changes older than this (ms)"
+    depends on ZMK_NEMU_LINK_STATE_QUEUE
+    range 200 4000
+    default 2000
+
+config ZMK_NEMU_LINK_HELD_INTERVAL_MS
+    int "Heartbeat interval while a key is held (ms, 0 = off)"
+    depends on ZMK_NEMU_LINK_STATE_RETRY
+    range 0 1000
+    default 250
+    help
+      A long hold (push-to-talk, layer hold) produces no key events, so only
+      heartbeats renew the link lease. While any key is held, send them at
+      this interval instead of LINK_INTERVAL_MS: four times the ACK chances
+      before the 5 s link expiry, and a faster release if the release frame
+      failed. Costs radio time only while a key is down.
+
 config ZMK_NEMU_LINK_TEST_DROP_RELEASE_ONCE
     bool "Drop the first immediate release snapshot to test periodic recovery"
     depends on ZMK_NEMU_LINK && ZMK_NEMU_LINK_MODE_SWITCH
