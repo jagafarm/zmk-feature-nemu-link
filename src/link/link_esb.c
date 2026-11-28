@@ -108,6 +108,25 @@ static uint16_t tx_id;
 static bool state_capture;
 static uint16_t state_msg_id;
 static atomic_t state_retry;
+/* Stall diagnostics: tell a link expiry, a radio wake failure and exhausted
+ * radio retries apart after the captain sees a stall (logged when LOG is on). */
+static uint32_t stall_expiry, stall_wake;
+static atomic_t state_fails, state_fail_run, state_fail_run_max, state_fail_since_ms;
+static atomic_t state_ok_ms, state_recovered_run, state_recovered_ms;
+#endif
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+#include <zmk/nemu_link/state_queue.h>
+enum { STATE_RESULT_PENDING, STATE_RESULT_OK, STATE_RESULT_FAIL };
+/* Completion of state_msg_id, written in ESB IRQ context. */
+static atomic_t state_result;
+static struct nemu_link_state_queue state_queue;
+static bool queue_inflight;
+static uint32_t queue_sent_gen;
+static uint64_t queue_sent_ms;
+static uint32_t queue_stuck;
+/* A queued frame always completes (success, fail or discard). This only
+ * guards against a lost completion stalling the queue for good. */
+#define QUEUE_INFLIGHT_MS 100
 #endif
 #define SERVICE_MS 10
 
@@ -363,8 +382,12 @@ int idle_wake(void) {
         if (peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_LOST) {
             nemu_link_packet_stats_disconnect();
             peripheral.phase = NEMU_LINK_LINK_PERIPHERAL_LOST;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+            stall_wake++;
+#endif
         }
-        LOG_WRN("idle wake failed err=%d; link reconnect required", err);
+        LOG_WRN("stall cause=wake err=%d count=%u; idle wake failed, link reconnect required", err,
+                idle_errors);
         return err;
     }
     wake_max_ms = MAX(wake_max_ms, (uint32_t)(k_uptime_get() - wake_start));
@@ -373,6 +396,24 @@ int idle_wake(void) {
     return 0;
 }
 #endif
+#endif
+
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+/* UP -> LOST without a wake failure: no application ACK for RELEASE_MS. */
+static void note_link_expiry(uint64_t now) {
+    stall_expiry++;
+    uint32_t ok_ago = (uint32_t)now - (uint32_t)atomic_get(&state_ok_ms);
+    LOG_WRN("stall cause=expiry count=%u no_ack_ms=%llu radio_fail_run=%ld last_radio_ok_ms_ago=%u "
+            "wake_errors=%u",
+            stall_expiry, (unsigned long long)(now - peripheral.confirmed_ms),
+            (long)atomic_get(&state_fail_run), ok_ago,
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
+            idle_errors
+#else
+            0U
+#endif
+    );
+}
 #endif
 
 bool nemu_link_studio_get_peripheral_rssi(uint8_t source, int8_t *rssi_dbm) {
@@ -479,6 +520,10 @@ static int send_frame_internal(uint8_t source, uint8_t *bytes, size_t size) {
     if (state_capture) {
         state_capture = false;
         state_msg_id = tx_id;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+        /* Same lock: an older STATE's completion cannot be read as this one's. */
+        atomic_set(&state_result, STATE_RESULT_PENDING);
+#endif
     }
 #endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
@@ -748,7 +793,30 @@ void nemu_link_radio_event(app_esb_event_t *event) {
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
     if ((event->evt_type == APP_ESB_EVT_TX_SUCCESS || event->evt_type == APP_ESB_EVT_TX_FAIL) &&
         event->msg_id && event->msg_id == state_msg_id) {
-        atomic_set(&state_retry, event->evt_type == APP_ESB_EVT_TX_FAIL);
+        bool failed = event->evt_type == APP_ESB_EVT_TX_FAIL;
+        atomic_set(&state_retry, failed);
+        uint32_t at = k_uptime_get_32();
+        if (failed) {
+            atomic_inc(&state_fails);
+            atomic_val_t run = atomic_inc(&state_fail_run) + 1;
+            if (run == 1) {
+                atomic_set(&state_fail_since_ms, (atomic_val_t)at);
+            }
+            if (run > atomic_get(&state_fail_run_max)) {
+                atomic_set(&state_fail_run_max, run);
+            }
+        } else {
+            atomic_val_t run = atomic_clear(&state_fail_run);
+            if (run) {
+                atomic_set(&state_recovered_run, run);
+                atomic_set(&state_recovered_ms,
+                           (atomic_val_t)(at - (uint32_t)atomic_get(&state_fail_since_ms)));
+            }
+            atomic_set(&state_ok_ms, (atomic_val_t)at);
+        }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+        atomic_set(&state_result, failed ? STATE_RESULT_FAIL : STATE_RESULT_OK);
+#endif
 #if !IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
         k_work_reschedule(&link_work, K_NO_WAIT);
 #endif
@@ -966,22 +1034,74 @@ static void request_ble_peers(void) {
 }
 #endif
 
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+static const struct nemu_link_state_queue_entry queue_wait_marker;
+#define QUEUE_WAIT (&queue_wait_marker)
+/* Resolve the in-flight head and pick what to send next: NULL = the live
+ * snapshot (heartbeat path), QUEUE_WAIT = a queued change is still in flight. */
+static const struct nemu_link_state_queue_entry *queue_service(uint64_t now) {
+    if (peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP) {
+        /* UP only: HELLO/LOST send the live state after reconnecting. */
+        unsigned int dropped = nemu_link_state_queue_clear(&state_queue);
+        queue_inflight = false;
+        if (dropped) {
+            LOG_WRN("stall queue drop reason=link_down n=%u phase=%u", dropped, peripheral.phase);
+        }
+        return NULL;
+    }
+    if (queue_inflight) {
+        atomic_val_t result = atomic_get(&state_result);
+        if (result == STATE_RESULT_OK) {
+            queue_inflight = false;
+            nemu_link_state_queue_pop(&state_queue, queue_sent_gen);
+        } else if (result == STATE_RESULT_FAIL) {
+            queue_inflight = false; /* state_retry resends the head at the probe interval. */
+        } else if (now - queue_sent_ms >= QUEUE_INFLIGHT_MS) {
+            queue_inflight = false;
+            queue_stuck++;
+            atomic_set(&state_retry, 1);
+        } else {
+            return QUEUE_WAIT;
+        }
+    }
+    unsigned int expired =
+        nemu_link_state_queue_expire(&state_queue, now, CONFIG_ZMK_NEMU_LINK_STATE_QUEUE_MS);
+    if (expired) {
+        LOG_WRN("stall queue drop reason=age n=%u fails=%ld", expired,
+                (long)atomic_get(&state_fail_run));
+    }
+    return nemu_link_state_queue_head(&state_queue);
+}
+#endif
+
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL)
 static void transmit_state(uint64_t now) {
     if (search_next(now) != now) {
         return;
     }
     struct nemu_link_link_keys output_keys = physical_keys;
+    bool usb_masked = false;
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) && IS_ENABLED(CONFIG_ZMK_USB)
     /* A standalone keyboard has its own USB endpoint. When it is selected,
      * keep the ESB session alive but prevent the dongle from duplicating HID. */
     if (zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_USB) {
         output_keys = (struct nemu_link_link_keys){0};
+        usb_masked = true;
     }
 #endif
     uint32_t message_start = nemu_link_profile_start();
     struct nemu_link_link_message message;
     struct nemu_link_link_keys previous = peripheral.last_keys;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+    const struct nemu_link_state_queue_entry *head = queue_service(now);
+    if (head == QUEUE_WAIT) {
+        return;
+    }
+    if (head && !usb_masked) {
+        output_keys = head->keys;
+    }
+#endif
+    ARG_UNUSED(usb_masked);
     if (!nemu_link_link_peripheral_next(&peripheral, now, output_keys, 0, &message)) {
         return;
     }
@@ -1027,6 +1147,7 @@ static void transmit_state(uint64_t now) {
     int err =
         send_message(&message, message.kind == NEMU_LINK_LINK_STATE ? received_mode : 0, false);
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    bool queued = !state_capture && !err;
     if (state_capture) {
         /* No frame was queued for this STATE: retry it like a TX_FAIL. */
         state_capture = false;
@@ -1034,6 +1155,16 @@ static void transmit_state(uint64_t now) {
     } else if (err && message.kind == NEMU_LINK_LINK_STATE) {
         atomic_set(&state_retry, 1);
     }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+    if (head && message.kind == NEMU_LINK_LINK_STATE && queued) {
+        /* Stop and wait: the next change goes out after this one completes. */
+        queue_inflight = true;
+        queue_sent_gen = head->gen;
+        queue_sent_ms = now;
+    }
+#else
+    ARG_UNUSED(queued);
+#endif
 #endif
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
     if (message.kind == NEMU_LINK_LINK_STATE &&
@@ -1071,6 +1202,11 @@ void zmk_nemu_link_position(const struct zmk_position_state_changed *pos) {
 #endif
     if (enabled) {
         search_input(k_uptime_get());
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+        if (peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_UP) {
+            nemu_link_state_queue_push(&state_queue, physical_keys, k_uptime_get());
+        }
+#endif
         /* Emit each physical transition without coalescing a quick press and
          * release into an empty bitmap before the periodic worker runs. */
         transmit_state(k_uptime_get());
@@ -1210,6 +1346,10 @@ int nemu_link_link_enable(bool value) {
 #endif
         release_dropped = false;
         fault_seen_press = (struct nemu_link_link_keys){0};
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+        nemu_link_state_queue_clear(&state_queue);
+        queue_inflight = false;
+#endif
 #endif
         next_stats = now + 3000;
         LOG_INF("link start role=%s heartbeat=%u release=%u battery=in-snapshot wire=%u",
@@ -1814,6 +1954,9 @@ static void process_rx_frame(struct rx_frame *frame) {
     if (previous == NEMU_LINK_LINK_PERIPHERAL_UP &&
         peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
         nemu_link_packet_stats_disconnect();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+        note_link_expiry(now);
+#endif
     }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_SYNC)
     if (fresh && message.kind == NEMU_LINK_LINK_ACK && message.studio_pending) {
@@ -1932,6 +2075,9 @@ static void service(struct k_work *work) {
     if (previous_phase == NEMU_LINK_LINK_PERIPHERAL_UP &&
         peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
         nemu_link_packet_stats_disconnect();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+        note_link_expiry(now);
+#endif
     }
     if (peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
         if (audio_callbacks && audio_callbacks->control) {
@@ -1956,11 +2102,24 @@ static void service(struct k_work *work) {
     bool state_retry_due = false;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
     state_retry_due = atomic_get(&state_retry) != 0;
+    atomic_val_t recovered = atomic_clear(&state_recovered_run);
+    if (recovered) {
+        LOG_WRN("stall cause=retries recovered fails=%ld ms=%ld", (long)recovered,
+                (long)atomic_get(&state_recovered_ms));
+    }
+#endif
+    uint32_t heartbeat_ms = NEMU_LINK_LINK_INTERVAL_MS;
+#if CONFIG_ZMK_NEMU_LINK_HELD_INTERVAL_MS > 0
+    /* A held key (push-to-talk, layer hold) makes no matrix events. More
+     * ACK chances keep the lease alive and expose a failure sooner. */
+    if (nemu_link_link_keys_any(physical_keys)) {
+        heartbeat_ms = MIN(heartbeat_ms, CONFIG_ZMK_NEMU_LINK_HELD_INTERVAL_MS);
+    }
 #endif
     peripheral.interval_ms = hop.searching || hop.pending || state_retry_due ||
                                      peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP
                                  ? hop_timing.probe_ms
-                                 : NEMU_LINK_LINK_INTERVAL_MS;
+                                 : heartbeat_ms;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     uint64_t deadline = next_tx_ms(now);
     bool must_wake = received_mode != 0;
@@ -2061,6 +2220,15 @@ static void service(struct k_work *work) {
 #endif
         LOG_INF("link stats bad_rx=%ld rx_full=%ld tx_error=%u", (long)atomic_get(&bad_rx),
                 (long)atomic_get(&rx_dropped), tx_errors);
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+        LOG_INF("stall stats expiry=%u wake=%u radio_fail=%ld fail_run_max=%ld", stall_expiry,
+                stall_wake, (long)atomic_get(&state_fails), (long)atomic_get(&state_fail_run_max));
+#endif
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
+        LOG_INF("stall queue depth=%u max=%u age_drop=%u full_merge=%u down_drop=%u stuck=%u",
+                state_queue.count, state_queue.max_depth, state_queue.expired,
+                state_queue.overflowed, state_queue.cleared, queue_stuck);
+#endif
 #if IS_ENABLED(CONFIG_BOARD_NEMU_LINK_DONGLE) && IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)
         LOG_INF("link receive diag decode_rejected=%u notice_rejected=%u stale=%u "
                 "kind_hello=%u kind_challenge=%u kind_state=%u kind_ack=%u "
