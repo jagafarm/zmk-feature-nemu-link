@@ -271,6 +271,16 @@ config ZMK_NEMU_LINK_LINK_TIMEOUT_INTERVALS
       are INTERVAL_MS times this value (5000ms with the defaults). Five periods
       allow for the one-transaction-delayed ACK and initial handshake.
 
+config ZMK_NEMU_LINK_STATE_RETRY
+    bool "Resend key state at the probe interval until ESB delivers it"
+    depends on ZMK_NEMU_LINK && ZMK_NEMU_LINK_ROLE_PERIPHERAL
+    default y
+    help
+      When the radio reports TX_FAIL (or enqueue fails) for the latest key
+      STATE, keep the peripheral on the probe interval and send the current
+      state again until one is delivered, instead of waiting for the next
+      key change or the idle heartbeat. The link ACK timeout still bounds it.
+
 config ZMK_NEMU_LINK_TEST_DROP_RELEASE_ONCE
     bool "Drop the first immediate release snapshot to test periodic recovery"
     depends on ZMK_NEMU_LINK && ZMK_NEMU_LINK_MODE_SWITCH
