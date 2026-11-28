@@ -114,6 +114,7 @@ endif()
 zephyr_library_include_directories("${ZEPHYR_MBEDTLS_MODULE_DIR}/include")
 zephyr_library_sources(src/packet_stats.c src/link/link.c src/link/link_peripheral.c src/link/link_frame.c src/link/split_frame.c
   src/link/link_esb.c src/radio/esb_hop_radio.c src/radio/radio_hw.c src/hop/hop.c)
+zephyr_library_sources_ifdef(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE src/link/state_queue.c)
 if(CONFIG_ZMK_SPLIT)
   zephyr_library_sources(src/link/link_split.c src/role/role_adapter.c)
 else()
