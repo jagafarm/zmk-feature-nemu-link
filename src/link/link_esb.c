@@ -1075,10 +1075,25 @@ static const struct nemu_link_state_queue_entry *queue_service(uint64_t now) {
 #endif
 
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL)
+/* Expire the lease and record UP -> LOST. Used by every tick site, so an
+ * expiry first seen on the key-press path is counted too. */
+static void peripheral_tick(uint64_t now) {
+    enum nemu_link_link_peripheral_phase previous = peripheral.phase;
+    nemu_link_link_peripheral_tick(&peripheral, now);
+    if (previous == NEMU_LINK_LINK_PERIPHERAL_UP &&
+        peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
+        nemu_link_packet_stats_disconnect();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+        note_link_expiry(now);
+#endif
+    }
+}
+
 static void transmit_state(uint64_t now) {
     if (search_next(now) != now) {
         return;
     }
+    peripheral_tick(now);
     struct nemu_link_link_keys output_keys = physical_keys;
     bool usb_masked = false;
 #if !IS_ENABLED(CONFIG_ZMK_SPLIT) && IS_ENABLED(CONFIG_ZMK_USB)
@@ -2070,15 +2085,7 @@ static void service(struct k_work *work) {
         k_work_reschedule(&link_work, K_MSEC(100));
         return;
     }
-    enum nemu_link_link_peripheral_phase previous_phase = peripheral.phase;
-    nemu_link_link_peripheral_tick(&peripheral, now);
-    if (previous_phase == NEMU_LINK_LINK_PERIPHERAL_UP &&
-        peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
-        nemu_link_packet_stats_disconnect();
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
-        note_link_expiry(now);
-#endif
-    }
+    peripheral_tick(now);
     if (peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_LOST) {
         if (audio_callbacks && audio_callbacks->control) {
             audio_callbacks->control(UINT8_MAX, false);
