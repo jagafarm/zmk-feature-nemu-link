@@ -243,6 +243,17 @@ config ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY
 config ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT
     int
     default 6
+config ZMK_NEMU_LINK_RETRANSMIT_STAGGER_US
+    int "Extra ESB retransmit delay per peripheral ID (us)"
+    depends on ZMK_NEMU_LINK
+    range 0 400
+    default 250
+    help
+      A transmitting peripheral waits PROTO_TX_RETRANSMIT_DELAY plus
+      PERIPHERAL_ID times this value between hardware retransmits. With one
+      shared spacing, two halves whose first attempts collide collide again on
+      every retransmit and both batches fail; with different spacing one of
+      them gets through within a few attempts. 0 restores the shared spacing.
 config ZMK_NEMU_LINK_PROTO_MSGQ_ITEMS
     int "Radio transmit queue capacity"
     depends on ZMK_NEMU_LINK
@@ -272,14 +283,28 @@ config ZMK_NEMU_LINK_LINK_TIMEOUT_INTERVALS
       allow for the one-transaction-delayed ACK and initial handshake.
 
 config ZMK_NEMU_LINK_STATE_RETRY
-    bool "Resend key state at the probe interval until ESB delivers it"
+    bool "Resend undelivered key state sooner than the heartbeat, with backoff"
     depends on ZMK_NEMU_LINK && ZMK_NEMU_LINK_ROLE_PERIPHERAL
     default y
     help
       When the radio reports TX_FAIL (or enqueue fails) for the latest key
-      STATE, keep the peripheral on the probe interval and send the current
-      state again until one is delivered, instead of waiting for the next
-      key change or the idle heartbeat. The link ACK timeout still bounds it.
+      STATE, send the current state again before the next key change or
+      heartbeat. Retry n waits the probe interval times 2^(n-1), at most the
+      heartbeat, plus jitter drawn from the peripheral ID. After
+      STATE_RETRY_MAX failures in a row the heartbeat takes over again, so a
+      half that keeps failing never holds the air the other half needs to
+      connect. A delivered STATE resets the count. The link ACK timeout still
+      bounds it.
+
+config ZMK_NEMU_LINK_STATE_RETRY_MAX
+    int "Accelerated key state resends per run of failures"
+    depends on ZMK_NEMU_LINK_STATE_RETRY
+    range 1 15
+    default 6
+    help
+      With the 20ms probe and 1000ms heartbeat the default resends after
+      about 20, 40, 80, 160, 320 and 640ms (each up to 50% later), then at
+      the heartbeat.
 
 config ZMK_NEMU_LINK_STATE_QUEUE
     bool "Deliver every key state change in order until ESB accepts it"
@@ -288,7 +313,7 @@ config ZMK_NEMU_LINK_STATE_QUEUE
     help
       While the link is UP, queue each key state change (up to 8) and send
       them one at a time: the next change goes out only after the previous
-      one got an ESB ACK, and a failed one is resent at the probe interval.
+      one got an ESB ACK, and a failed one is resent as STATE_RETRY allows.
       A short tap whose press failed is then still delivered as a press and
       a release. Changes older than STATE_QUEUE_MS are dropped (the current
       state is kept and still retried); the queue is cleared when the link

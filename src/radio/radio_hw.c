@@ -94,7 +94,12 @@ static int hw_start_with_address(app_esb_mode_t mode, bool hop_enabled, uint8_t 
 #endif
     config.data_whitening = IS_ENABLED(CONFIG_ZMK_NEMU_LINK_DATA_WHITENING);
     config.whitening_iv = CONFIG_ZMK_NEMU_LINK_DATA_WHITENING_IV;
-    config.retransmit_delay = CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY;
+    /* Per-sender spacing: halves whose first attempts collide drift apart on
+     * the retransmits instead of colliding on every one. PRX ignores it. */
+    uint16_t stagger_us = CONFIG_ZMK_NEMU_LINK_PERIPHERAL_ID *
+                          CONFIG_ZMK_NEMU_LINK_RETRANSMIT_STAGGER_US;
+    config.retransmit_delay = CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_DELAY +
+                              (mode == APP_ESB_MODE_PTX ? stagger_us : 0);
     config.retransmit_count = measurement ? 0 : CONFIG_ZMK_NEMU_LINK_PROTO_TX_RETRANSMIT_COUNT;
     config.tx_mode = ESB_TXMODE_MANUAL_START;
     config.selective_auto_ack = true;

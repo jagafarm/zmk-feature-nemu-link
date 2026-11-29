@@ -103,10 +103,14 @@ void zmk_nemu_link_set_receiver_ready(bool ready) { atomic_set(&receiver_ready, 
 #endif
 static uint16_t tx_id;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
-/* The id of the latest queued key STATE frame. TX_FAIL of that id keeps the
- * probe interval until a later STATE is delivered (TX_SUCCESS). */
+#include <zmk/nemu_link/state_retry.h>
+/* The id of the latest queued key STATE frame. TX_FAIL of that id counts one
+ * more failure; service() resends with backoff until a later STATE is
+ * delivered (TX_SUCCESS clears the count). */
 static bool state_capture;
 static uint16_t state_msg_id;
+/* Consecutive undelivered STATE sends (TX_FAIL, enqueue failure, lost
+ * completion). 0 = nothing to resend. */
 static atomic_t state_retry;
 /* Stall diagnostics: tell a link expiry, a radio wake failure and exhausted
  * radio retries apart after the captain sees a stall (logged when LOG is on). */
@@ -794,7 +798,11 @@ void nemu_link_radio_event(app_esb_event_t *event) {
     if ((event->evt_type == APP_ESB_EVT_TX_SUCCESS || event->evt_type == APP_ESB_EVT_TX_FAIL) &&
         event->msg_id && event->msg_id == state_msg_id) {
         bool failed = event->evt_type == APP_ESB_EVT_TX_FAIL;
-        atomic_set(&state_retry, failed);
+        if (failed) {
+            atomic_inc(&state_retry);
+        } else {
+            atomic_clear(&state_retry);
+        }
         uint32_t at = k_uptime_get_32();
         if (failed) {
             atomic_inc(&state_fails);
@@ -1055,11 +1063,11 @@ static const struct nemu_link_state_queue_entry *queue_service(uint64_t now) {
             queue_inflight = false;
             nemu_link_state_queue_pop(&state_queue, queue_sent_gen);
         } else if (result == STATE_RESULT_FAIL) {
-            queue_inflight = false; /* state_retry resends the head at the probe interval. */
+            queue_inflight = false; /* state_retry resends the head with backoff. */
         } else if (now - queue_sent_ms >= QUEUE_INFLIGHT_MS) {
             queue_inflight = false;
             queue_stuck++;
-            atomic_set(&state_retry, 1);
+            atomic_inc(&state_retry);
         } else {
             return QUEUE_WAIT;
         }
@@ -1166,9 +1174,9 @@ static void transmit_state(uint64_t now) {
     if (state_capture) {
         /* No frame was queued for this STATE: retry it like a TX_FAIL. */
         state_capture = false;
-        atomic_set(&state_retry, 1);
+        atomic_inc(&state_retry);
     } else if (err && message.kind == NEMU_LINK_LINK_STATE) {
-        atomic_set(&state_retry, 1);
+        atomic_inc(&state_retry);
     }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_QUEUE)
     if (head && message.kind == NEMU_LINK_LINK_STATE && queued) {
@@ -2106,15 +2114,6 @@ static void service(struct k_work *work) {
     if (search_next(now) == now) {
         hop_service(now);
     }
-    bool state_retry_due = false;
-#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
-    state_retry_due = atomic_get(&state_retry) != 0;
-    atomic_val_t recovered = atomic_clear(&state_recovered_run);
-    if (recovered) {
-        LOG_WRN("stall cause=retries recovered fails=%ld ms=%ld", (long)recovered,
-                (long)atomic_get(&state_recovered_ms));
-    }
-#endif
     uint32_t heartbeat_ms = NEMU_LINK_LINK_INTERVAL_MS;
 #if CONFIG_ZMK_NEMU_LINK_HELD_INTERVAL_MS > 0
     /* A held key (push-to-talk, layer hold) makes no matrix events. More
@@ -2123,10 +2122,24 @@ static void service(struct k_work *work) {
         heartbeat_ms = MIN(heartbeat_ms, CONFIG_ZMK_NEMU_LINK_HELD_INTERVAL_MS);
     }
 #endif
-    peripheral.interval_ms = hop.searching || hop.pending || state_retry_due ||
+    uint32_t up_interval_ms = heartbeat_ms;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STATE_RETRY)
+    atomic_val_t recovered = atomic_clear(&state_recovered_run);
+    if (recovered) {
+        LOG_WRN("stall cause=retries recovered fails=%ld ms=%ld", (long)recovered,
+                (long)atomic_get(&state_recovered_ms));
+    }
+    /* Back off and spread the resends of an undelivered STATE, then leave it to
+     * the heartbeat: a half that keeps failing must not hold the air the other
+     * half needs to finish its HELLO/CHALLENGE handshake. */
+    up_interval_ms = nemu_link_state_retry_interval_ms(
+        (uint32_t)atomic_get(&state_retry), CONFIG_ZMK_NEMU_LINK_STATE_RETRY_MAX,
+        hop_timing.probe_ms, heartbeat_ms, CONFIG_ZMK_NEMU_LINK_PERIPHERAL_ID, state_msg_id);
+#endif
+    peripheral.interval_ms = hop.searching || hop.pending ||
                                      peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP
                                  ? hop_timing.probe_ms
-                                 : heartbeat_ms;
+                                 : up_interval_ms;
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     uint64_t deadline = next_tx_ms(now);
     bool must_wake = received_mode != 0;
