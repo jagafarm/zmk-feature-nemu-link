@@ -288,6 +288,10 @@ static K_WORK_DEFINE(profile_work, profile_switch);
 
 static bool search_active;
 static uint64_t search_started_ms;
+static uint64_t search_hold_until;
+static struct {
+    uint32_t hold_set, hold_block, hop_busy, hop_wait_rx, hop_applied;
+} search_diag;
 
 /* Keep a short existing dwell/probe window to collect delayed ACK payloads.
  * An unsuccessful HELLO restart must not renew the fast-search period. */
@@ -509,6 +513,11 @@ static int send_frame_internal(uint8_t source, uint8_t *bytes, size_t size) {
      * replaying stale fragments ahead of current input and Studio traffic. */
     if (wire_kind(bytes, size) != NEMU_LINK_WIRE_AUDIO) {
         packet.max_retry = CONFIG_ZMK_NEMU_LINK_DELIVERY_RETRIES;
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL)
+        if (hop.searching && nemu_link_hop_channel_count > 1U) {
+            packet.max_retry = CONFIG_ZMK_NEMU_LINK_SEARCH_RETRIES;
+        }
+#endif
     }
     unsigned int key = irq_lock();
     if (++tx_id == 0) {
@@ -1483,6 +1492,11 @@ static void hop_service(uint64_t now) {
 #else
     uint8_t index;
     bool change = channel_hop_available && nemu_link_hop_peripheral_next(&hop, now, &index);
+    if (change && hop.searching && peripheral.phase != NEMU_LINK_LINK_PERIPHERAL_UP &&
+        now < search_hold_until) {
+        search_diag.hold_block++;
+        change = false;
+    }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_IDLE)
     if (change && idle_wake()) {
         return;
@@ -1509,12 +1523,19 @@ static void hop_service(uint64_t now) {
             nemu_link_split_discard_input();
             nemu_link_hop_peripheral_applied(&hop, now, index);
             peripheral.has_sent = false; /* Immediate full snapshot on new RF. */
+            search_diag.hop_applied++;
 #endif
             k_msgq_purge(&link_rx);
             LOG_INF("hop channel epoch=%u index=%u rf=%u search=%u", hop.epoch, hop.index,
                     nemu_link_hop_channels[hop.index], hop.searching);
         }
     }
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL)
+    else if (change) {
+        search_diag.hop_wait_rx++;
+    }
+    search_diag.hop_busy += err == -EBUSY;
+#endif
     nemu_link_radio_service();
     irq_unlock(key);
     if (err && err != -EBUSY) {
@@ -1581,6 +1602,15 @@ static bool authenticate_rx_frame(struct rx_frame *frame, uint64_t now) {
                 search_update(now);
                 if (search_active) {
                     search_started_ms = now;
+                }
+                if (CONFIG_ZMK_NEMU_LINK_SEARCH_HOLD_MS) {
+                    search_hold_until = now + CONFIG_ZMK_NEMU_LINK_SEARCH_HOLD_MS;
+                    search_diag.hold_set++;
+                }
+                if (IS_ENABLED(CONFIG_ZMK_NEMU_LINK_RADIO_DIAGNOSTIC)) {
+                    LOG_INF("auth step source=%u from=%u to=%u idx=%u rf=%u", frame->pipe,
+                            previous_auth, security->phase, hop.index,
+                            nemu_link_hop_channels[hop.index]);
                 }
             }
 #endif
@@ -1992,6 +2022,7 @@ static void process_rx_frame(struct rx_frame *frame) {
         }
     }
     if (fresh && peripheral.phase == NEMU_LINK_LINK_PERIPHERAL_UP && previous != peripheral.phase) {
+        search_hold_until = 0;
         LOG_INF("link UP source=%u session=%u", message.source, peripheral.session);
     }
 #if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_AUTO_BLE)
@@ -2092,6 +2123,7 @@ static void service(struct k_work *work) {
         }
         LOG_WRN("link ACK timeout source=%u; starting new HELLO",
                 CONFIG_ZMK_NEMU_LINK_PERIPHERAL_ID);
+        search_hold_until = 0;
         nemu_link_split_discard_input();
         uint32_t restart_nonce = fresh_nonce();
         if (restart_nonce) {
@@ -2318,6 +2350,12 @@ static void service(struct k_work *work) {
         }
         nemu_link_split_diag_log();
         nemu_link_radio_diag_log();
+#if IS_ENABLED(CONFIG_ZMK_NEMU_LINK_ROLE_PERIPHERAL)
+        LOG_INF("search diag hold_set=%u hold_block=%u hop_busy=%u hop_wait_rx=%u hop_applied=%u "
+                "idx=%u",
+                search_diag.hold_set, search_diag.hold_block, search_diag.hop_busy,
+                search_diag.hop_wait_rx, search_diag.hop_applied, hop.index);
+#endif
 #if IS_ENABLED(CONFIG_ZMK_DYNAMIC_SETTINGS) && IS_ENABLED(CONFIG_ZMK_NEMU_LINK_STUDIO_PROTOCOL)
         nemu_link_settings_esb_diag_log();
 #endif

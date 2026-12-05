@@ -453,6 +453,22 @@ config ZMK_NEMU_LINK_SEARCH_INTERVAL_MS
       Window starts vary by up to 600ms to avoid locking to the dongle patrol.
       Sleep between windows; normal input timing resumes once connected.
 
+config ZMK_NEMU_LINK_SEARCH_HOLD_MS
+    int "Stay on a channel after authentication progress while searching (ms)"
+    depends on ZMK_NEMU_LINK_HOP && ZMK_NEMU_LINK_ROLE_PERIPHERAL
+    range 0 2000
+    default 500
+    help
+      Only a new authentication phase extends the hold. 0 disables it.
+
+config ZMK_NEMU_LINK_SEARCH_RETRIES
+    int "Extra ordered attempts while searching several channels"
+    depends on ZMK_NEMU_LINK_HOP && ZMK_NEMU_LINK_ROLE_PERIPHERAL
+    range 0 15
+    default 0
+    help
+      Replaces ZMK_NEMU_LINK_DELIVERY_RETRIES during the channel search only.
+
 config ZMK_NEMU_LINK_MULTI_DONGLE
     bool "Select between registered ESB dongles"
     depends on ZMK_NEMU_LINK_HOP && ZMK_NEMU_LINK_STUDIO_PROTOCOL
